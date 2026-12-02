@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import NoReturn, Protocol
 
-from agent_board.night.assignment import AssignmentError, decode, seal
+from agent_board.night.assignment import AssignmentError, decode, proven_no_work, seal
 from agent_board.night.config import EXISTING_LOGIN, VerifierConfig
 from agent_board.night.environment import (
     ASSIGNMENT_FD_ENV,
@@ -24,7 +24,7 @@ from agent_board.night.environment import (
     TOKEN_FILE_ENV,
     WORKDIR_ROOT_ENV,
 )
-from agent_board.night.gate import GuardState
+from agent_board.night.gate import NO_WORK, GuardState
 from agent_board.night.ledger import CapturedAssignment, Ledger
 from agent_board.night_inspection import unit_cgroup
 from agent_board.night_state import LocalJournal
@@ -84,7 +84,7 @@ def exec_native(
     ledger: Ledger,
     environ: Mapping[str, str],
     system: System,
-) -> NoReturn:
+) -> str:
     """The unit's main process: re-checks everything as root at the last moment, drops to the agent, then execs.
 
     Every stop path commits request_stop to the journal before its first kill, so this step either started
@@ -126,6 +126,9 @@ def exec_native(
     agent = config.agents.get(record.principal)
     if agent is None or agent.uid != record.uid:
         raise ExecRefused("principal_mismatch")
+    if _proven_no_work(ledger, run_id):
+        logger.info("night run %s ends with no work: its capture was proven empty; no model launched", run_id)
+        return NO_WORK
     assignment = _captured_assignment(ledger, run_id, record.principal)
     exec_uid = agent.exec_uid
     account = system.account(exec_uid)
@@ -179,6 +182,15 @@ def exec_native(
         raise ExecRefused("agent_login_unconfigured")
     module = CLI_LAUNCHER if agent.existing_login else config.launcher_module
     system.execve(python, [python, "-I", "-m", module, run_id], environment)
+
+
+def _proven_no_work(ledger: Ledger, run_id: str) -> bool:
+    captured = ledger.captured(run_id)
+    return (
+        isinstance(captured, CapturedAssignment)
+        and not captured.aborted_after_apply
+        and proven_no_work(captured.snapshot, captured.assignment)
+    )
 
 
 def _captured_assignment(ledger: Ledger, run_id: str, principal: str) -> bytes:

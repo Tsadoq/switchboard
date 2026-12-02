@@ -271,6 +271,17 @@ def _positive_int(value: Any) -> bool:
     return type(value) is int and value > 0
 
 
+def proven_no_work(snapshot: str, assignment: bytes | None) -> bool:
+    if assignment is not None:
+        return False
+    try:
+        value = json.loads(snapshot, object_pairs_hook=_unique, parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        return False
+    wakes = value.get("wakes") if isinstance(value, dict) else None
+    return isinstance(wakes, list) and not wakes
+
+
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
