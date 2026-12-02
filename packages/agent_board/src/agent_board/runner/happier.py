@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 from collections.abc import Mapping
@@ -19,6 +20,8 @@ _CHILDREN_HEADER = "Active sessions:"
 _STOPPED = "Session stopped"
 _NOT_STOPPED = "Failed to stop session"
 _REDACTED = "<redacted>"
+_NODE_DEP0169 = re.compile(r"^\(node:\d+\) \[DEP0169\] DeprecationWarning: ")
+_NODE_DEP0169_HINT = "(Use `node --trace-deprecation ...` to show where the warning was created)"
 logger = logging.getLogger(__name__)
 
 
@@ -239,9 +242,23 @@ class Happier:
         except subprocess.TimeoutExpired:
             raise HappierError("timeout") from None
         if completed.returncode != 0:
-            logger.warning("%s exited %d: %s", shown, completed.returncode, completed.stderr.strip())
+            logger.warning("%s exited %d: %s", shown, completed.returncode, _diagnostic(completed.stderr))
         return completed
 
 
 def _model_flag(model: str | None) -> tuple[str, ...]:
     return () if model is None else ("--model", model)
+
+
+def _diagnostic(stderr: str) -> str:
+    kept: list[str] = []
+    skip_hint = False
+    for line in stderr.splitlines():
+        if skip_hint and line == _NODE_DEP0169_HINT:
+            skip_hint = False
+            continue
+        skip_hint = bool(_NODE_DEP0169.match(line))
+        if skip_hint:
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
