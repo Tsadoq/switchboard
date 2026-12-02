@@ -13,7 +13,7 @@ from agent_board.night.board import SignedBoard
 from agent_board.night.config import VerifierConfig, load, trusted_file
 from agent_board.night.controller import Controller
 from agent_board.night.execstep import ExecRefused, LiveSystem, exec_native
-from agent_board.night.gate import GuardState, open_gate
+from agent_board.night.gate import NO_WORK, OPEN, GuardState, gate_outcome
 from agent_board.night.latch import latch_stop
 from agent_board.night.ledger import Ledger
 from agent_board.night.sync import BoardSync
@@ -53,10 +53,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command in ("gate", "exec") and args.run_id is None:
         parser.error(f"{args.command} needs a run id")
     if args.command == "gate":
-        return 0 if _gate(args.run_id, config.guard_unit, ledger, journal) else 1
+        return 0 if _gate(args.run_id, config.guard_unit, ledger, journal) in (OPEN, NO_WORK) else 1
     if args.command == "exec":
         try:
-            exec_native(
+            outcome = exec_native(
                 args.run_id,
                 config=config,
                 journal=journal,
@@ -67,6 +67,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ExecRefused as refusal:
             logger.error("night run %s will not execute: %s", args.run_id, refusal)
             return 1
+        return 0 if outcome == NO_WORK else 1
     if args.command == "guard":
         _guard(config, args.config, ledger, journal)
     _serve(config, args.config, ledger, journal)
@@ -109,8 +110,8 @@ def _guard(config: VerifierConfig, config_path: Path, ledger: Ledger, journal: L
     guard.serve(deadline_guard, timer, guard.systemd_notify(os.environ))
 
 
-def _gate(run_id: str, guard_unit: str, ledger: Ledger, journal: LocalJournal) -> bool:
-    return open_gate(
+def _gate(run_id: str, guard_unit: str, ledger: Ledger, journal: LocalJournal) -> str:
+    return gate_outcome(
         run_id,
         ledger=ledger,
         journal=journal,

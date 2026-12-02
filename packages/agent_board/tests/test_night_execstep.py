@@ -1,4 +1,5 @@
 import errno
+import itertools
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -10,9 +11,9 @@ from agent_board import night_state
 from agent_board.night.assignment import Assignment, NightPolicy, decode, encode, read_sealed
 from agent_board.night.config import parse
 from agent_board.night.execstep import Account, ExecRefused, exec_native
-from agent_board.night.gate import GuardState
+from agent_board.night.gate import CLOSED, NO_WORK, OPEN, GuardState, gate_outcome
 from agent_board.night.latch import latch_stop
-from agent_board.night.ledger import Arm, CaptureContext, Ledger, Pending
+from agent_board.night.ledger import Arm, CaptureContext, CapturedAssignment, Ledger, Pending
 from agent_board.night_inspection import unit_cgroup
 from agent_board.night_state import ClockReading, Grant, LocalJournal
 
@@ -196,8 +197,8 @@ class Rig:
         self.assignment = store_assignment(self.ledger, self.run_id, "pi@huginn")
         self.system = FakeSystem(self.run_id)
 
-    def run(self, invocation: str = OWN, existing: bool = False, token_file: str | None = None) -> None:
-        exec_native(
+    def run(self, invocation: str = OWN, existing: bool = False, token_file: str | None = None) -> str:
+        return exec_native(
             self.run_id,
             config=_config(existing, token_file),
             journal=self.journal,
@@ -412,7 +413,6 @@ def test_a_night_group_any_requesting_account_belongs_to_is_refused_before_dropp
     ("change", "reason"),
     [
         pytest.param("none", "no_captured_assignment", id="no-capture"),
-        pytest.param("empty", "empty_assignment", id="empty"),
         pytest.param("other", "assignment_mismatch", id="other-run"),
     ],
 )
@@ -462,3 +462,145 @@ def test_an_existing_login_token_file_reaches_the_launcher_as_a_path_only(rig: R
     assert environment["SWITCHBOARD_NIGHT_TOKEN_FILE"] == "/home/agent/.claude/oauth-token.env"
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in environment
     os.close(int(environment["SWITCHBOARD_NIGHT_ASSIGNMENT_FD"]))
+
+
+def store_capture(ledger: Ledger, run_id: str, *, snapshot: str, assignment: bytes | None) -> None:
+    receipt = Pending(str(uuid4()), "capture", run_id, {"receipt_id": "c"})
+    ledger.persist_capture(receipt, CaptureContext("pi@huginn", 1_600.0, POLICY))
+    counter = ledger.identity().acked_counter + 1
+    ledger.acknowledge(
+        receipt.receipt_id,
+        journal_id=ledger.identity().journal_id or str(uuid4()),
+        counter=counter,
+        capture=(snapshot, assignment),
+    )
+
+
+def test_a_proven_empty_capture_ends_with_no_work_before_any_drop_or_exec(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    fresh = Ledger(tmp_path / "state" / "no-work.sqlite3")
+    fresh.record_binding(rig.run_id, uid=UID, boot_id=BOOT, invocation_id=OWN, cgroup="/x")
+    receipt = Pending(str(uuid4()), "binding", rig.run_id, {"receipt_id": "r"})
+    fresh.persist(receipt)
+    fresh.acknowledge(receipt.receipt_id, journal_id=str(uuid4()), counter=1)
+    fresh.arm(Arm(rig.run_id, BOOT, GUARD, 700.0, 1_600.0))
+    store_capture(fresh, rig.run_id, snapshot='{"wakes": []}', assignment=None)
+    rig.ledger = fresh
+
+    assert rig.run() == NO_WORK
+    assert rig.system.calls == [], "a no-work run reached the drop"
+    assert rig.system.executed is None
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "assignment", "reason"),
+    [
+        pytest.param('{"wakes": [{"id": 1}]}', None, "empty_assignment", id="held-wakes-null-assignment"),
+        pytest.param("not json", None, "empty_assignment", id="malformed-snapshot"),
+        pytest.param('{"wakes": "none"}', None, "empty_assignment", id="wakes-not-a-list"),
+        pytest.param('{"other": []}', None, "empty_assignment", id="no-wakes-key"),
+    ],
+)
+def test_a_null_assignment_that_is_not_a_proven_empty_capture_still_refuses(
+    tmp_path: Path, snapshot: str, assignment: bytes | None, reason: str
+) -> None:
+    rig = Rig(tmp_path)
+    fresh = Ledger(tmp_path / "state" / "fresh.sqlite3")
+    fresh.record_binding(rig.run_id, uid=UID, boot_id=BOOT, invocation_id=OWN, cgroup="/x")
+    receipt = Pending(str(uuid4()), "binding", rig.run_id, {"receipt_id": "r"})
+    fresh.persist(receipt)
+    fresh.acknowledge(receipt.receipt_id, journal_id=str(uuid4()), counter=1)
+    fresh.arm(Arm(rig.run_id, BOOT, GUARD, 700.0, 1_600.0))
+    store_capture(fresh, rig.run_id, snapshot=snapshot, assignment=assignment)
+    rig.ledger = fresh
+
+    with pytest.raises(ExecRefused, match=reason):
+        rig.run()
+    assert rig.system.calls == []
+
+
+def test_an_aborted_after_apply_empty_capture_is_never_a_no_work_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = Rig(tmp_path)
+    aborted = CapturedAssignment(rig.run_id, str(uuid4()), '{"wakes": []}', None, aborted_after_apply=True)
+    monkeypatch.setattr(rig.ledger, "captured", lambda run_id: aborted)
+
+    with pytest.raises(ExecRefused, match="no_captured_assignment"):
+        rig.run()
+    assert rig.system.calls == []
+
+
+def test_a_stale_invocation_cannot_end_as_no_work_either(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    fresh = Ledger(tmp_path / "state" / "stale-empty.sqlite3")
+    fresh.record_binding(rig.run_id, uid=UID, boot_id=BOOT, invocation_id=OWN, cgroup="/x")
+    receipt = Pending(str(uuid4()), "binding", rig.run_id, {"receipt_id": "r"})
+    fresh.persist(receipt)
+    fresh.acknowledge(receipt.receipt_id, journal_id=str(uuid4()), counter=1)
+    fresh.arm(Arm(rig.run_id, BOOT, GUARD, 700.0, 1_600.0))
+    store_capture(fresh, rig.run_id, snapshot='{"wakes": []}', assignment=None)
+    rig.ledger = fresh
+
+    with pytest.raises(ExecRefused, match="binding_mismatch"):
+        rig.run(invocation="e" * 32)
+    assert rig.system.calls == []
+
+
+def _gate(
+    rig: Rig,
+    *,
+    boottime: list[float],
+    environ: dict[str, str] | None = None,
+    guard: GuardState | None = None,
+) -> str:
+    readings = itertools.chain(boottime, itertools.repeat(1_000.0))
+    return gate_outcome(
+        rig.run_id,
+        ledger=rig.ledger,
+        journal=rig.journal,
+        environ={"INVOCATION_ID": OWN} if environ is None else environ,
+        boot_id=lambda: BOOT,
+        guard=lambda: guard or GuardState(True, GUARD),
+        boottime=lambda: next(readings),
+        sleep=lambda seconds: None,
+    )
+
+
+def test_the_gate_reports_no_work_for_a_proven_empty_capture_and_still_proves_nothing_else(
+    tmp_path: Path,
+) -> None:
+    rig = Rig(tmp_path)
+    fresh = Ledger(tmp_path / "state" / "gate-empty.sqlite3")
+    fresh.record_binding(rig.run_id, uid=UID, boot_id=BOOT, invocation_id=OWN, cgroup="/x")
+    receipt = Pending(str(uuid4()), "binding", rig.run_id, {"receipt_id": "r"})
+    fresh.persist(receipt)
+    fresh.acknowledge(receipt.receipt_id, journal_id=str(uuid4()), counter=1)
+    fresh.arm(Arm(rig.run_id, BOOT, GUARD, 700.0, 1_600.0))
+    store_capture(fresh, rig.run_id, snapshot='{"wakes": []}', assignment=None)
+    rig.ledger = fresh
+
+    assert _gate(rig, boottime=[0.0, 0.0]) == NO_WORK
+
+
+def test_the_gate_opens_for_a_real_assignment_and_is_closed_for_adjacent_failures(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    assert _gate(rig, boottime=[0.0, 0.0]) == OPEN
+    assert _gate(rig, boottime=[0.0, 0.0], environ={"INVOCATION_ID": "e" * 32}) == CLOSED
+    assert _gate(rig, boottime=[0.0, 0.0], environ={}) == CLOSED
+    assert _gate(rig, boottime=[0.0, 0.0], guard=GuardState(False, GUARD)) == CLOSED
+    assert _gate(rig, boottime=[0.0, 1_000.0]) == CLOSED
+
+
+def test_the_gate_stays_closed_when_the_capture_is_empty_but_the_guard_is_not_active(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    fresh = Ledger(tmp_path / "state" / "gate-guard.sqlite3")
+    fresh.record_binding(rig.run_id, uid=UID, boot_id=BOOT, invocation_id=OWN, cgroup="/x")
+    receipt = Pending(str(uuid4()), "binding", rig.run_id, {"receipt_id": "r"})
+    fresh.persist(receipt)
+    fresh.acknowledge(receipt.receipt_id, journal_id=str(uuid4()), counter=1)
+    fresh.arm(Arm(rig.run_id, BOOT, GUARD, 700.0, 1_600.0))
+    store_capture(fresh, rig.run_id, snapshot='{"wakes": []}', assignment=None)
+    rig.ledger = fresh
+
+    assert _gate(rig, boottime=[0.0, 1_000.0], guard=GuardState(False, GUARD)) == CLOSED
